@@ -536,7 +536,9 @@ class AdversarialAttackGUI:
 
         def worker():
             epsilon_range = np.linspace(0.01, 0.1, 6)
-            methods = list(ATTACKS.keys())
+            # Only FGSM and PGD take an epsilon budget; DeepFool and C&W
+            # ignore it, so sweeping them would repeat one identical run.
+            methods = [m for m in ATTACKS if m in ('FGSM', 'PGD')]
             points = []
             total = len(methods) * len(epsilon_range)
             done = 0
