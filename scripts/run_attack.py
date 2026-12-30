@@ -40,6 +40,7 @@ class AdversarialAttackGUI:
 
         self.current_original = None
         self.current_perturbed = None
+        self._history_lock = threading.Lock()
         self.attack_history = {'iterations': [], 'loss': [], 'confidence': []}
 
         self.setup_ui()
@@ -240,6 +241,15 @@ class AdversarialAttackGUI:
         """Thread-safe status update."""
         self.root.after(0, lambda: self.status_var.set(message))
 
+    def _attack_settings(self):
+        """Read Tk variables on the main thread and hand plain values to a worker.
+
+        Tk variables belong to the Tk thread; reading them from a worker can raise or
+        corrupt state. Workers only ever see the tuple returned here.
+        """
+        return (self.attack_method_var.get(), self.epsilon_var.get(),
+                self.iterations_var.get())
+
     def close_program(self):
         try:
             plt.close('all')
@@ -275,7 +285,7 @@ class AdversarialAttackGUI:
             self.show_error("Please enter a search term")
             return
         self.set_status(f"Searching for '{term}'...")
-        self.start_worker(self._search_worker, term)
+        self.start_worker(self._search_worker, term, self._attack_settings())
 
     def load_from_url(self):
         url = self.url_var.get().strip()
@@ -283,7 +293,7 @@ class AdversarialAttackGUI:
             self.show_error("Please enter an image URL")
             return
         self.set_status("Loading image from URL...")
-        self.start_worker(self._url_worker, url)
+        self.start_worker(self._url_worker, url, self._attack_settings())
 
     def load_from_file(self):
         path = filedialog.askopenfilename(
@@ -293,28 +303,28 @@ class AdversarialAttackGUI:
         if not path:
             return
         self.set_status(f"Loading {os.path.basename(path)}...")
-        self.start_worker(self._file_worker, path)
+        self.start_worker(self._file_worker, path, self._attack_settings())
 
-    def _search_worker(self, term):
+    def _search_worker(self, term, settings):
         try:
             image_url = find_image_url(term, self.pexels_api_key)
             self.set_status(f"Found image for '{term}', running attack...")
             image = load_image_from_url(image_url)
-            self._process_image(image, f"Search: {term}")
+            self._process_image(image, f"Search: {term}", settings)
         except Exception as e:
             self.report_error(f"Search error: {e}")
 
-    def _url_worker(self, url):
+    def _url_worker(self, url, settings):
         try:
             image = load_image_from_url(url)
-            self._process_image(image, "Direct URL")
+            self._process_image(image, "Direct URL", settings)
         except Exception as e:
             self.report_error(f"URL error: {e}")
 
-    def _file_worker(self, path):
+    def _file_worker(self, path, settings):
         try:
             image = load_image_from_file(path)
-            self._process_image(image, f"File: {os.path.basename(path)}")
+            self._process_image(image, f"File: {os.path.basename(path)}", settings)
         except Exception as e:
             self.report_error(f"File error: {e}")
 
@@ -335,11 +345,9 @@ class AdversarialAttackGUI:
             kwargs.update(c=1.0, max_iter=iterations)
         return attack_fn(self.model, input_tensor, label, **kwargs)
 
-    def _process_image(self, image, source):
+    def _process_image(self, image, source, settings):
         try:
-            attack_method = self.attack_method_var.get()
-            epsilon = self.epsilon_var.get()
-            iterations = self.iterations_var.get()
+            attack_method, epsilon, iterations = settings
 
             input_tensor = self.transform(image).unsqueeze(0).to(self.device)
 
@@ -348,7 +356,8 @@ class AdversarialAttackGUI:
                 original_pred = original_output.argmax(dim=1)
                 original_conf = torch.softmax(original_output, dim=1).max().item()
 
-            self.attack_history = {'iterations': [], 'loss': [], 'confidence': []}
+            with self._history_lock:
+                self.attack_history = {'iterations': [], 'loss': [], 'confidence': []}
             self.set_status(f"Running {attack_method} attack...")
 
             perturbed = self.run_attack(attack_method, input_tensor,
@@ -360,9 +369,8 @@ class AdversarialAttackGUI:
                 adv_pred = adv_output.argmax(dim=1)
                 adv_conf = torch.softmax(adv_output, dim=1).max().item()
 
-            self.current_original = input_tensor
-            self.current_perturbed = perturbed
-
+            # show_results runs on the Tk thread and publishes the shared tensors there;
+            # a worker must not assign GUI-shared state the main thread may be reading.
             self.root.after(0, lambda: self.show_results(
                 source, attack_method, original_pred.item(), original_conf,
                 adv_pred.item(), adv_conf, input_tensor, perturbed, adv_output))
@@ -373,6 +381,8 @@ class AdversarialAttackGUI:
                      adv_pred, adv_conf, original_tensor, perturbed_tensor,
                      adv_output):
         try:
+            self.current_original = original_tensor
+            self.current_perturbed = perturbed_tensor
             original_img = self.tensor_to_image(original_tensor)
             adversarial_img = self.tensor_to_image(perturbed_tensor)
             perturbation = adversarial_img - original_img
@@ -446,14 +456,15 @@ class AdversarialAttackGUI:
         ax.set_ylabel("Value")
         ax.grid(True, alpha=0.3)
 
-        iters = self.attack_history['iterations']
+        with self._history_lock:
+            iters = list(self.attack_history['iterations'])
+            losses = np.array(list(self.attack_history['loss']), dtype=float)
+            confs = np.array(list(self.attack_history['confidence']), dtype=float)
         if not iters:
             ax.text(0.5, 0.5, 'No progression data', transform=ax.transAxes,
                     ha='center', va='center', alpha=0.6, style='italic')
             return
 
-        losses = np.array(self.attack_history['loss'], dtype=float)
-        confs = np.array(self.attack_history['confidence'], dtype=float)
         if len(losses) > 1 and losses.max() > losses.min():
             losses = (losses - losses.min()) / (losses.max() - losses.min())
 
@@ -467,9 +478,10 @@ class AdversarialAttackGUI:
 
     def update_attack_progress(self, iteration, loss_val, confidence):
         """Attack progress callback; safe to call from worker threads."""
-        self.attack_history['iterations'].append(iteration)
-        self.attack_history['loss'].append(loss_val)
-        self.attack_history['confidence'].append(confidence)
+        with self._history_lock:
+            self.attack_history['iterations'].append(iteration)
+            self.attack_history['loss'].append(loss_val)
+            self.attack_history['confidence'].append(confidence)
 
         def redraw():
             self.ax5.clear()
@@ -526,6 +538,8 @@ class AdversarialAttackGUI:
         if self.current_original is None:
             messagebox.showwarning("No Image", "Please run an attack first!")
             return
+        # Capture the tensor on the Tk thread; a later attack replaces the attribute.
+        base_original = self.current_original.clone()
 
         surface_window = tk.Toplevel(self.root)
         surface_window.title("3D Attack Surface - Computing...")
@@ -544,7 +558,7 @@ class AdversarialAttackGUI:
             done = 0
 
             with torch.no_grad():
-                original_output = self.model(self.current_original)
+                original_output = self.model(base_original)
                 original_pred = original_output.argmax(dim=1)
                 original_conf = torch.softmax(original_output, dim=1).max().item()
 
@@ -552,7 +566,7 @@ class AdversarialAttackGUI:
                 for eps in epsilon_range:
                     try:
                         perturbed = self.run_attack(
-                            method, self.current_original.clone(),
+                            method, base_original.clone(),
                             original_pred, eps, 15)
                         with torch.no_grad():
                             adv_output = self.model(perturbed)
